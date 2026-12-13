@@ -762,6 +762,11 @@ pub const Surface = extern struct {
         /// and the matching left mouse release should also be suppressed.
         suppress_left_mouse_release: bool = false,
 
+        /// The mouse button currently held down for an active GestureClick
+        /// press that was forwarded to the core surface. Used to release the
+        /// button if GTK cancels the gesture before emitting `released`.
+        pressed_mouse_button: ?input.MouseButton = null,
+
         /// How much pending horizontal scroll do we have?
         pending_horizontal_scroll: f64 = 0.0,
 
@@ -3017,6 +3022,12 @@ pub const Surface = extern struct {
             return;
         }
 
+        // Any non-suppressed left press starts a fresh sequence, so clear
+        // any stale suppression flag.
+        if (button == .left) {
+            priv.suppress_left_mouse_release = false;
+        }
+
         if (button == .middle and
             !priv.gtk_enable_primary_paste and
             !core_surface.mouseReportingActive())
@@ -3024,17 +3035,29 @@ pub const Surface = extern struct {
             return;
         }
 
-        const consumed = consumed: {
-            const gtk_mods = event.getModifierState();
-            const mods = gtk_key.translateMods(gtk_mods);
-            break :consumed core_surface.mouseButtonCallback(
-                .press,
-                button,
+        const gtk_mods = event.getModifierState();
+        const mods = gtk_key.translateMods(gtk_mods);
+
+        // If a previous button press never received a release or cancel
+        // before this new press, release it first so core doesn't stay stuck.
+        if (priv.pressed_mouse_button) |prev_button| {
+            priv.pressed_mouse_button = null;
+            if (core_surface.mouseButtonCallback(
+                .release,
+                prev_button,
                 mods,
-            ) catch |err| err: {
-                log.warn("error in key callback err={}", .{err});
-                break :err false;
-            };
+            )) |_| {} else |err| {
+                log.warn("error releasing previous mouse button err={}", .{err});
+            }
+        }
+
+        const consumed = core_surface.mouseButtonCallback(
+            .press,
+            button,
+            mods,
+        ) catch |err| err: {
+            log.warn("error in key callback err={}", .{err});
+            break :err false;
         };
 
         // If a right click isn't consumed, mouseButtonCallback selects the hovered
@@ -3058,6 +3081,8 @@ pub const Surface = extern struct {
             const popover = priv.context_menu.as(gtk.Popover);
             popover.setPointingTo(&rect);
             popover.popup();
+        } else {
+            priv.pressed_mouse_button = button;
         }
     }
 
@@ -3080,12 +3105,13 @@ pub const Surface = extern struct {
             return;
         }
 
-        if (button == .middle and
-            !priv.gtk_enable_primary_paste and
-            !surface.mouseReportingActive())
-        {
+        // Only forward a release if we forwarded the matching press (e.g.
+        // ignore releases after handing off to the context menu, suppressed
+        // middle clicks, or an already-cancelled gesture).
+        if (priv.pressed_mouse_button != button) {
             return;
         }
+        priv.pressed_mouse_button = null;
 
         const mods = gtk_key.translateMods(gtk_mods);
         const consumed = surface.mouseButtonCallback(
@@ -3107,6 +3133,33 @@ pub const Surface = extern struct {
                 log.warn("failed to activate the on-screen keyboard", .{});
             }
         }
+    }
+
+    fn gcMouseCancel(
+        gesture: *gtk.GestureClick,
+        _: ?*gdk.EventSequence,
+        self: *Self,
+    ) callconv(.c) void {
+        const priv = self.private();
+        priv.suppress_left_mouse_release = false;
+
+        const button = priv.pressed_mouse_button orelse return;
+        priv.pressed_mouse_button = null;
+
+        const surface = priv.core_surface orelse return;
+        const mods: input.Mods = if (gesture.as(gtk.EventController).getCurrentEvent()) |event|
+            gtk_key.translateMods(event.getModifierState())
+        else
+            .{};
+
+        _ = surface.mouseButtonCallback(
+            .release,
+            button,
+            mods,
+        ) catch |err| {
+            log.warn("error in mouse cancel callback err={}", .{err});
+            return;
+        };
     }
 
     fn ecMouseMotion(
@@ -4037,6 +4090,7 @@ pub const Surface = extern struct {
             class.bindTemplateCallback("key_released", &ecKeyReleased);
             class.bindTemplateCallback("mouse_down", &gcMouseDown);
             class.bindTemplateCallback("mouse_up", &gcMouseUp);
+            class.bindTemplateCallback("mouse_cancel", &gcMouseCancel);
             class.bindTemplateCallback("mouse_motion", &ecMouseMotion);
             class.bindTemplateCallback("mouse_leave", &ecMouseLeave);
             class.bindTemplateCallback("scroll", &ecMouseScroll);

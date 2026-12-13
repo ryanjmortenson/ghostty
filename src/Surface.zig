@@ -265,6 +265,19 @@ const Mouse = struct {
     fn activeLeftClickPin(self: *const Mouse, screens: *const terminal.ScreenSet) ?*terminal.Pin {
         return self.selection_gesture.validatedLeftClickPin(screens);
     }
+
+    /// Returns the first currently pressed mouse button, if any.
+    fn pressedButton(self: *const Mouse) ?input.MouseButton {
+        for (self.click_state, 0..) |state, i| {
+            if (state == .press) return @fromBackingInt(@intCast(i));
+        }
+        return null;
+    }
+
+    /// Clear the pressed state for a specific mouse button.
+    fn clearButton(self: *Mouse, button: input.MouseButton) void {
+        self.click_state[@intCast(@backingInt(button))] = .release;
+    }
 };
 
 /// Keyboard state for the surface.
@@ -3891,13 +3904,7 @@ fn mouseReport(
         );
 
         // Whether any button is pressed at all.
-        opts.any_button_pressed = pressed: {
-            for (self.mouse.click_state) |state| {
-                if (state != .release) break :pressed true;
-            }
-
-            break :pressed false;
-        };
+        opts.any_button_pressed = self.mouse.pressedButton() != null;
 
         // Keep track of our last reported viewport cell for event
         // deduplication.
@@ -4304,7 +4311,7 @@ pub fn mouseButtonCallback(
                 try self.queueRender();
 
                 // Don't consume so that we show the context menu in apprt.
-                return false;
+                break :sel;
             },
             .copy => {
                 if (self.io.terminal.screens.active.selection) |sel| {
@@ -4352,6 +4359,14 @@ pub fn mouseButtonCallback(
 
         // Consume the event such that the context menu is not displayed.
         return true;
+    }
+
+    // If a right-click press is not consumed, the apprt may open a native
+    // context menu that grabs pointer input and swallows the matching
+    // release. Clear the pressed state so subsequent motion events cannot
+    // get stuck reporting a right-button drag.
+    if (button == .right and action == .press) {
+        self.mouse.clearButton(.right);
     }
 
     return false;
@@ -4841,18 +4856,15 @@ pub fn cursorPosCallback(
         // Shift overrides mouse "grabbing" in the window, taken from Kitty.
         // This only applies if there is a mouse button pressed so that
         // movement reports are not affected.
-        if (self.mouse.mods.shift and !self.mouseShiftCapture(false)) {
-            for (self.mouse.click_state) |state| {
-                if (state != .release) break :report;
-            }
+        if (self.mouse.mods.shift and !self.mouseShiftCapture(false) and
+            self.mouse.pressedButton() != null)
+        {
+            break :report;
         }
 
         // We use the first mouse button we find pressed in order to report
         // since the spec (afaict) does not say...
-        const button: ?input.MouseButton = button: for (self.mouse.click_state, 0..) |state, i| {
-            if (state == .press)
-                break :button @fromBackingInt(@intCast(i));
-        } else null;
+        const button: ?input.MouseButton = self.mouse.pressedButton();
 
         self.mouseReport(button, .motion, self.mouse.mods, pos);
 
@@ -6761,6 +6773,19 @@ test "Mouse.click_state holds every button" {
     for (mouse.click_state) |state| {
         try std.testing.expectEqual(.press, state);
     }
+}
+
+test "Mouse.pressedButton and clearButton" {
+    const testing = std.testing;
+
+    var mouse: Mouse = .{};
+    try testing.expectEqual(@as(?input.MouseButton, null), mouse.pressedButton());
+
+    mouse.click_state[@backingInt(input.MouseButton.right)] = .press;
+    try testing.expectEqual(@as(?input.MouseButton, .right), mouse.pressedButton());
+
+    mouse.clearButton(.right);
+    try testing.expectEqual(@as(?input.MouseButton, null), mouse.pressedButton());
 }
 
 test "promptClickRelativeRow" {
