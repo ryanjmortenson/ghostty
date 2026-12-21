@@ -763,8 +763,8 @@ pub const Surface = extern struct {
         suppress_left_mouse_release: bool = false,
 
         /// The mouse button currently held down for an active GestureClick
-        /// press that was forwarded to the core surface. Used to release the
-        /// button if GTK cancels the gesture before emitting `released`.
+        /// press that was forwarded to the core surface. Used to cancel the
+        /// press if GTK cancels the gesture before emitting `released`.
         pressed_mouse_button: ?input.MouseButton = null,
 
         /// How much pending horizontal scroll do we have?
@@ -3039,17 +3039,12 @@ pub const Surface = extern struct {
         const mods = gtk_key.translateMods(gtk_mods);
 
         // If a previous button press never received a release or cancel
-        // before this new press, release it first so core doesn't stay stuck.
-        if (priv.pressed_mouse_button) |prev_button| {
-            priv.pressed_mouse_button = null;
-            if (core_surface.mouseButtonCallback(
-                .release,
-                prev_button,
-                mods,
-            )) |_| {} else |err| {
-                log.warn("error releasing previous mouse button err={}", .{err});
-            }
-        }
+        // before this new press, cancel it first so core doesn't stay stuck.
+        self.cancelPressedMouseButton();
+
+        // Set this before the callback so that a cancel during the callback
+        // isn't missed.
+        priv.pressed_mouse_button = button;
 
         const consumed = core_surface.mouseButtonCallback(
             .press,
@@ -3064,6 +3059,9 @@ pub const Surface = extern struct {
         // word and returns false. We can use this to handle the context menu
         // opening under normal scenarios.
         if (!consumed and button == .right) {
+            // Core already considers the button released.
+            priv.pressed_mouse_button = null;
+
             signals.menu.impl.emit(
                 self,
                 null,
@@ -3081,8 +3079,6 @@ pub const Surface = extern struct {
             const popover = priv.context_menu.as(gtk.Popover);
             popover.setPointingTo(&rect);
             popover.popup();
-        } else {
-            priv.pressed_mouse_button = button;
         }
     }
 
@@ -3136,29 +3132,23 @@ pub const Surface = extern struct {
     }
 
     fn gcMouseCancel(
-        gesture: *gtk.GestureClick,
+        _: *gtk.GestureClick,
         _: ?*gdk.EventSequence,
         self: *Self,
     ) callconv(.c) void {
-        const priv = self.private();
-        priv.suppress_left_mouse_release = false;
+        self.private().suppress_left_mouse_release = false;
+        self.cancelPressedMouseButton();
+    }
 
+    /// Tell core that the forwarded button press, if any, won't be released.
+    fn cancelPressedMouseButton(self: *Self) void {
+        const priv = self.private();
         const button = priv.pressed_mouse_button orelse return;
         priv.pressed_mouse_button = null;
 
         const surface = priv.core_surface orelse return;
-        const mods: input.Mods = if (gesture.as(gtk.EventController).getCurrentEvent()) |event|
-            gtk_key.translateMods(event.getModifierState())
-        else
-            .{};
-
-        _ = surface.mouseButtonCallback(
-            .release,
-            button,
-            mods,
-        ) catch |err| {
+        surface.mouseButtonCancel(button) catch |err| {
             log.warn("error in mouse cancel callback err={}", .{err});
-            return;
         };
     }
 

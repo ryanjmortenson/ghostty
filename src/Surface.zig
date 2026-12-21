@@ -233,6 +233,11 @@ const Mouse = struct {
     /// the array needs one more slot than that to hold every button.
     click_state: [input.MouseButton.max + 1]input.MouseButtonState = @splat(.release),
 
+    /// Whether the current press of each button was reported to the running
+    /// program, indexed like `click_state`. If the press is cancelled, only
+    /// a program that saw the press should see a release.
+    press_reported: [input.MouseButton.max + 1]bool = @splat(false),
+
     /// The last mods state when the last mouse button (whatever it was) was
     /// pressed or release.
     mods: input.Mods = .{},
@@ -274,9 +279,34 @@ const Mouse = struct {
         return null;
     }
 
-    /// Clear the pressed state for a specific mouse button.
-    fn clearButton(self: *Mouse, button: input.MouseButton) void {
-        self.click_state[@intCast(@backingInt(button))] = .release;
+    /// Record a press or release of a button. A new press is unreported
+    /// until `press_reported` is set.
+    fn setButton(
+        self: *Mouse,
+        button: input.MouseButton,
+        state: input.MouseButtonState,
+    ) void {
+        const idx: usize = @intCast(@backingInt(button));
+        self.click_state[idx] = state;
+        self.press_reported[idx] = false;
+    }
+
+    /// Abandon a press that will never get its release. Returns true if the
+    /// press was reported to the running program, in which case the program
+    /// still needs a release.
+    ///
+    /// The terminal's selection is left as it is.
+    fn cancelButton(
+        self: *Mouse,
+        button: input.MouseButton,
+        t: *terminal.Terminal,
+    ) bool {
+        const idx: usize = @intCast(@backingInt(button));
+        if (self.click_state[idx] != .press) return false;
+        const reported = self.press_reported[idx];
+        self.setButton(button, .release);
+        if (button == .left) self.selection_gesture.reset(t);
+        return reported;
     }
 };
 
@@ -4001,7 +4031,14 @@ pub fn mouseButtonCallback(
     }
 
     // Always record our latest mouse state
-    self.mouse.click_state[@intCast(@backingInt(button))] = action;
+    self.mouse.setButton(button, action);
+
+    // The apprt treats an error like an unconsumed press and may open its
+    // context menu, so the right button can't stay pressed. See the end of
+    // this function.
+    errdefer if (button == .right and action == .press) {
+        self.mouse.setButton(.right, .release);
+    };
 
     // Always show the mouse again if it is hidden
     if (self.mouse.hidden) self.showMouse();
@@ -4154,6 +4191,9 @@ pub fn mouseButtonCallback(
                 self.mouse.mods,
                 pos,
             );
+            if (action == .press) {
+                self.mouse.press_reported[@intCast(@backingInt(button))] = true;
+            }
 
             // If we're doing mouse reporting, we do not support any other
             // selection or highlighting.
@@ -4366,10 +4406,43 @@ pub fn mouseButtonCallback(
     // release. Clear the pressed state so subsequent motion events cannot
     // get stuck reporting a right-button drag.
     if (button == .right and action == .press) {
-        self.mouse.clearButton(.right);
+        self.mouse.setButton(.right, .release);
     }
 
     return false;
+}
+
+/// Called when a button press given to mouseButtonCallback will never get
+/// its release, such as when the windowing system cancels the click.
+///
+/// This is not a click: it never opens links, moves the prompt cursor, or
+/// copies the selection. It does nothing if the button isn't pressed.
+///
+/// The renderer state mutex MUST NOT be held.
+pub fn mouseButtonCancel(self: *Surface, button: input.MouseButton) !void {
+    // Crash metadata in case we crash in here
+    crash.sentry.thread_state = self.crashThreadState();
+    defer crash.sentry.thread_state = null;
+
+    // If we have an inspector, we always queue a render
+    defer if (self.inspector != null) self.queueRender() catch {};
+
+    self.renderer_state.mutex.lockUncancelable(global.io());
+    defer self.renderer_state.mutex.unlock(global.io());
+
+    const reported = self.mouse.cancelButton(button, self.renderer_state.terminal);
+
+    // Cancelling the left button ends any drag, so stop its scrolling.
+    if (button == .left and self.selection_scroll_active) {
+        self.queueIo(.{ .selection_scroll = false }, .locked);
+    }
+
+    // We use our last known mods because a cancel may not come from an input
+    // event. We ignore shift because the program already saw the press.
+    if (reported and self.isMouseReporting()) {
+        const pos = try self.rt_surface.getCursorPos();
+        self.mouseReport(button, .release, self.mouse.mods, pos);
+    }
 }
 
 /// Requires the renderer state mutex is held.
@@ -6775,17 +6848,94 @@ test "Mouse.click_state holds every button" {
     }
 }
 
-test "Mouse.pressedButton and clearButton" {
+test "Mouse.pressedButton and setButton" {
     const testing = std.testing;
 
     var mouse: Mouse = .{};
     try testing.expectEqual(@as(?input.MouseButton, null), mouse.pressedButton());
 
-    mouse.click_state[@backingInt(input.MouseButton.right)] = .press;
+    mouse.setButton(.right, .press);
     try testing.expectEqual(@as(?input.MouseButton, .right), mouse.pressedButton());
 
-    mouse.clearButton(.right);
+    mouse.setButton(.right, .release);
     try testing.expectEqual(@as(?input.MouseButton, null), mouse.pressedButton());
+}
+
+test "Mouse.cancelButton only asks for a release if the press was reported" {
+    const testing = std.testing;
+
+    var t: terminal.Terminal = try .init(testing.io, testing.allocator, .{ .cols = 10, .rows = 3 });
+    defer t.deinit(testing.allocator);
+
+    var mouse: Mouse = .{};
+    const idx = @backingInt(input.MouseButton.middle);
+
+    // Not pressed
+    try testing.expect(!mouse.cancelButton(.middle, &t));
+
+    // Pressed and reported. A second cancel has nothing left to release.
+    mouse.setButton(.middle, .press);
+    mouse.press_reported[idx] = true;
+    try testing.expect(mouse.cancelButton(.middle, &t));
+    try testing.expectEqual(@as(?input.MouseButton, null), mouse.pressedButton());
+    try testing.expect(!mouse.cancelButton(.middle, &t));
+
+    // A later press doesn't inherit the reported state.
+    mouse.setButton(.middle, .press);
+    mouse.press_reported[idx] = true;
+    mouse.setButton(.middle, .release);
+    mouse.setButton(.middle, .press);
+    try testing.expect(!mouse.cancelButton(.middle, &t));
+}
+
+test "Mouse: mouseButtonCancel ends a drag without acting as a click" {
+    // The none runtime has no surface to report a cursor position.
+    if (comptime apprt.runtime == apprt.none) return error.SkipZigTest;
+
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    // Only the fields a cancel should need are set. Handling this as a
+    // release would also need the config and the apprt surface.
+    const surface = try alloc.create(Surface);
+    defer alloc.destroy(surface);
+    surface.inspector = null;
+    surface.selection_scroll_active = false;
+    surface.mouse = .{};
+    surface.io.terminal = try .init(testing.io, alloc, .{ .cols = 10, .rows = 3 });
+    const t = &surface.io.terminal;
+    defer t.deinit(alloc);
+    var mutex: std.Io.Mutex = .init;
+    surface.renderer_state.mutex = &mutex;
+    surface.renderer_state.terminal = t;
+
+    // Mouse tracking is on, but shift kept the press from being reported.
+    t.flags.mouse_event = .button;
+    surface.mouse.mods = .{ .shift = true };
+
+    const screen = t.screens.active;
+    const start = screen.pages.pin(.{ .viewport = .{ .x = 1, .y = 0 } }).?;
+    const end = screen.pages.pin(.{ .viewport = .{ .x = 4, .y = 0 } }).?;
+    surface.mouse.setButton(.left, .press);
+    _ = try surface.mouse.selection_gesture.press(t, .{
+        .time = null,
+        .pin = start,
+        .xpos = 0,
+        .ypos = 0,
+        .max_distance = 1,
+        .repeat_interval = 0,
+        .word_boundary_codepoints = &.{},
+        .behaviors = &.{ .cell, .word, .line },
+    });
+    try screen.select(.init(start, end, false));
+
+    try surface.mouseButtonCancel(.left);
+
+    try testing.expectEqual(@as(?input.MouseButton, null), surface.mouse.pressedButton());
+    try testing.expectEqual(@as(u3, 0), surface.mouse.selection_gesture.left_click_count);
+    try testing.expect(surface.mouse.selection_gesture.left_click_pin == null);
+    try testing.expect(screen.selection != null);
+    try testing.expect(surface.mouse.mods.shift);
 }
 
 test "promptClickRelativeRow" {
